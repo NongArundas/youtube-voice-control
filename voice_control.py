@@ -1,18 +1,35 @@
 import array
 import ctypes
 import json
+import platform
 import queue
 import subprocess
 import sys
 import time
 from typing import Optional
+
 import sounddevice as sd
 from vosk import Model, KaldiRecognizer
 
+OPERATING_SYSTEM = platform.system()
 SAMPLE_RATE = 16000
 WAKE_TIMEOUT = 10
 INPUT_GAIN = 2.0
-audio_queue = queue.Queue()
+WAKE_GRAMMAR = '["hi youtube", "[unk]"]'
+COMMAND_GRAMMAR = '["next", "next video", "previous", "pause", "play", "[unk]"]'
+WINDOWS_MEDIA_KEYS = {
+    "next": 0xB0,
+    "previous": 0xB1,
+    "pause": 0xF8,
+    "play": 0xFA,
+}
+MEDIA_COMMANDS = (
+    ("next", "Next video"),
+    ("previous", "Previous video"),
+    ("pause", "Pause"),
+    ("play", "Play"),
+)
+audio_queue: queue.Queue[bytes] = queue.Queue()
 
 def amplify_audio(data: bytes) -> bytes:
     samples = array.array("h")
@@ -21,7 +38,8 @@ def amplify_audio(data: bytes) -> bytes:
         samples[index] = max(-32768, min(32767, round(sample * INPUT_GAIN)))
     return samples.tobytes()
 
-def audio_callback(indata, frames, time_info, status):
+def audio_callback(indata, *callback_args) -> None:
+    status = callback_args[-1]
     if status:
         print(status, file=sys.stderr)
     audio_queue.put(amplify_audio(bytes(indata)))
@@ -33,20 +51,14 @@ def firefox_player() -> Optional[str]:
             return player
     return None
 
-def send_windows_media_key(action: str):
-    media_keys = {
-        "next": 0xB0,
-        "previous": 0xB1,
-        "pause": 0xF8,
-        "play": 0xFA,
-    }
-    key = media_keys[action]
+def send_windows_media_key(action: str) -> None:
+    key = WINDOWS_MEDIA_KEYS[action]
     keybd_event = ctypes.windll.user32.keybd_event
     keybd_event(key, 0, 0, 0)
     keybd_event(key, 0, 0x0002, 0)
 
 def is_firefox_active() -> bool:
-    if sys.platform == "win32":
+    if OPERATING_SYSTEM == "Windows":
         result = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq firefox.exe", "/FO", "CSV", "/NH"],
             capture_output=True,
@@ -54,16 +66,16 @@ def is_firefox_active() -> bool:
             check=True,
         )
         return "firefox.exe" in result.stdout.lower()
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError(f"Unsupported operating system: {sys.platform}")
+    if OPERATING_SYSTEM != "Linux":
+        raise RuntimeError(f"Unsupported operating system: {OPERATING_SYSTEM}")
     return firefox_player() is not None
 
-def media_action(action: str):
-    if sys.platform == "win32":
+def media_action(action: str) -> None:
+    if OPERATING_SYSTEM == "Windows":
         send_windows_media_key(action)
         return
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError(f"Unsupported operating system: {sys.platform}")
+    if OPERATING_SYSTEM != "Linux":
+        raise RuntimeError(f"Unsupported operating system: {OPERATING_SYSTEM}")
 
     player = firefox_player()
     if player is None:
@@ -71,8 +83,8 @@ def media_action(action: str):
         return
     subprocess.run(["playerctl", f"--player={player}", action], check=False)
 
-def speak(text: str):
-    if sys.platform == "win32":
+def speak(text: str) -> None:
+    if OPERATING_SYSTEM == "Windows":
         escaped_text = text.replace("'", "''")
         command = (
             "Add-Type -AssemblyName System.Speech; "
@@ -84,11 +96,11 @@ def speak(text: str):
             check=True,
         )
         return
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError(f"Unsupported operating system: {sys.platform}")
+    if OPERATING_SYSTEM != "Linux":
+        raise RuntimeError(f"Unsupported operating system: {OPERATING_SYSTEM}")
     subprocess.run(["spd-say", "--wait", text], check=True)
 
-def clear_audio_queue():
+def clear_audio_queue() -> None:
     while True:
         try:
             audio_queue.get_nowait()
@@ -112,30 +124,21 @@ def listen_for_text(recognizer: KaldiRecognizer, timeout: float) -> Optional[str
     return None
 
 def media_action_for_text(text: str) -> bool:
-    if "next" in text:
-        print("-> Next video")
-        media_action("next")
-    elif "previous" in text:
-        print("-> Previous video")
-        media_action("previous")
-    elif "pause" in text:
-        print("-> Pause")
-        media_action("pause")
-    elif "play" in text:
-        print("-> Play")
-        media_action("play")
-    else:
-        return False
-    return True
+    for action, label in MEDIA_COMMANDS:
+        if action in text:
+            print(f"-> {label}")
+            media_action(action)
+            return True
+    return False
 
-def main():
+def main() -> None:
     print("Loading offline Vosk model...")
     model = Model(model_name="vosk-model-small-en-us-0.15")
-    wake_recognizer = KaldiRecognizer(model, SAMPLE_RATE, '["hi youtube", "[unk]"]')
+    wake_recognizer = KaldiRecognizer(model, SAMPLE_RATE, WAKE_GRAMMAR)
     command_recognizer = KaldiRecognizer(
         model,
         SAMPLE_RATE,
-        '["next", "next video", "previous", "pause", "play", "[unk]"]',
+        COMMAND_GRAMMAR,
     )
     print("Ready! Say 'Hi YouTube' to start.")
 
